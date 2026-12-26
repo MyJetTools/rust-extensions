@@ -105,6 +105,42 @@ pub async fn withdraw(
 }
 ```
 
+## Initialize at start
+
+Results live in memory, so a restart forgets them. If you store them — in Postgres, for example — pass them to `init` at start, and a retry of a request which was answered before the restart gets that answer without executing anything.
+
+```rust
+use rust_extensions::idempotency::{by_process_id, by_user_id_and_process_id};
+
+pub struct ChargeRow {
+    pub user_id: i64,
+    pub request_id: String,
+    pub receipt: String,
+}
+
+/// `rows` are what was stored, the oldest first.
+pub fn init_charges(
+    charges: &by_process_id::IdempotencyCache<String, f64, String, String>,
+    rows: Vec<ChargeRow>,
+) {
+    // (process id, result) - any iterator of them. An error is a result too: Err(..)
+    charges.init(rows.into_iter().map(|row| (row.request_id, Ok(row.receipt))));
+}
+
+/// The same for a pair of ids.
+pub fn init_charges_of_users(
+    charges: &by_user_id_and_process_id::IdempotencyCache<i64, String, f64, String, String>,
+    rows: Vec<ChargeRow>,
+) {
+    // (user id, process id, result)
+    charges.init(rows.into_iter().map(|row| (row.user_id, row.request_id, Ok(row.receipt))));
+}
+```
+
+- **The oldest first.** Results are evicted in the order they were passed. If there are more than `max_amount`, the last ones are kept.
+- **The last result of an id counts** if the id occurs more than once.
+- **Once, before the first `execute`.** `init` panics if the cache already holds anything: a request which came in earlier did not see the stored results, so it may have been executed twice. Before or after `register_execution` makes no difference.
+
 ## Contracts
 
 - **The last N results are kept.** N is `max_amount`, `DEFAULT_MAX_AMOUNT` = 1000. The oldest-completed result is evicted first, and a hit does not refresh an entry. `0` means "deduplicate concurrent retries, remember nothing". In `by_user_id_and_process_id` the cap is shared by all users. Lookups scan linearly — right for thousands, not for hundreds of thousands.

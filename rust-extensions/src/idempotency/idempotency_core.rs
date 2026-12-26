@@ -99,6 +99,43 @@ impl<TKey: PartialEq, TExecution: ?Sized, TOk, TErr> IdempotencyCore<TKey, TExec
         }
     }
 
+    /// Memorizes the answers which were given before this process started. They come in the
+    /// order they were completed in, the oldest first.
+    ///
+    /// Panics unless the cache is still empty: a key which got here earlier was claimed
+    /// without looking at these answers, so it may have been executed for a second time.
+    pub fn init(&self, items: impl Iterator<Item = (TKey, Result<TOk, TErr>)>) {
+        // Outside the lock: what the iterator does, and for how long, is up to the caller.
+        let mut items: Vec<_> = items.collect();
+
+        let mut inner = self.inner.lock();
+
+        if !inner.items.is_empty() {
+            panic!(
+                "Can not init the idempotency cache {} - it is already in use",
+                self.name
+            );
+        }
+
+        // From the newest to the oldest. That way we stop at `max_amount` instead of adding
+        // what has to be evicted right away, and out of several answers to the same key the
+        // last one is the one which stays.
+        while inner.items.len() < inner.max_amount {
+            let Some((key, result)) = items.pop() else {
+                break;
+            };
+
+            if inner.find_index(|item_key| *item_key == key).is_some() {
+                continue;
+            }
+
+            inner.items.push_front(IdempotencyCacheItem {
+                key: Arc::new(key),
+                entry: IdempotencyEntry::Completed(result.map(Arc::new).map_err(Arc::new)),
+            });
+        }
+    }
+
     /// Borrowed, not cloned - the caller only needs it for the duration of its own
     /// `&self`, so the hot path costs one atomic load and no refcount traffic.
     fn get_execution(&self) -> &TExecution {

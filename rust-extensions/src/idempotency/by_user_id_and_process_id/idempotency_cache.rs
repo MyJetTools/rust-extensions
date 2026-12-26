@@ -39,8 +39,8 @@ struct UserIdAndProcessId<TUserId, TProcessId> {
 ///   parks and is released with the very same result;
 /// - **a retry after it finished** - gets the memorized result immediately.
 ///
-/// Everything else - memorized errors, FIFO eviction, `max_amount == 0`, cancellation,
-/// timeouts and panics - works exactly as described on
+/// Everything else - memorized errors, FIFO eviction, `max_amount == 0`, restarts,
+/// cancellation, timeouts and panics - works exactly as described on
 /// [`by_process_id::IdempotencyCache`](crate::idempotency::by_process_id::IdempotencyCache).
 ///
 /// `max_amount` caps the memorized answers of the whole cache, not of each user: the
@@ -141,6 +141,41 @@ impl<
         execution: RegisteredExecution<TUserId, TProcessId, TParams, TOk, TErr>,
     ) {
         self.core.register_execution(execution);
+    }
+
+    /// Fills the cache at start with the results which were produced before it: a retry of
+    /// any of these requests gets its result and executes nothing.
+    ///
+    /// Each item is a user id, a process id and their result, **the oldest first** - they are
+    /// evicted in this very order. The last `max_amount` of them are kept - of all users
+    /// together, and if a pair of ids occurs more than once, its last result counts.
+    ///
+    /// Call it once and before the first `execute`; whether the execution is registered by
+    /// then does not matter. Panics if the cache already holds anything: a request which was
+    /// let in earlier could have been a retry of one of `items`, and then it was executed
+    /// twice.
+    ///
+    /// ```no_run
+    /// # use rust_extensions::idempotency::by_user_id_and_process_id::IdempotencyCache;
+    /// # struct Row { user_id: i64, process_id: String, receipt: String }
+    /// # fn example(cache: IdempotencyCache<i64, String, f64, String, String>, rows: Vec<Row>) {
+    /// cache.init(
+    ///     rows.into_iter()
+    ///         .map(|row| (row.user_id, row.process_id, Ok(row.receipt))),
+    /// );
+    /// # }
+    /// ```
+    pub fn init(&self, items: impl IntoIterator<Item = (TUserId, TProcessId, Result<TOk, TErr>)>) {
+        self.core
+            .init(items.into_iter().map(|(user_id, process_id, result)| {
+                (
+                    UserIdAndProcessId {
+                        user_id,
+                        process_id,
+                    },
+                    result,
+                )
+            }));
     }
 
     /// Returns the result of `process_id` of `user_id`, executing it only if it has to be
@@ -442,6 +477,34 @@ mod tests {
             let result = cache.execute(UserId("alice"), ProcessId(1), 200).await;
             assert_eq!(result.unwrap().as_str(), "alice:1:200");
             assert_eq!(executions.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn init_restores_the_result_of_the_pair_of_ids() {
+        create_runtime().block_on(async {
+            let executions = Arc::new(AtomicUsize::new(0));
+
+            // Before the execution is registered - `init` does not need it.
+            let cache: TestCache = IdempotencyCache::new_with_max_amount("test", 10);
+            cache.init([(
+                UserId("alice"),
+                ProcessId(1),
+                Ok("before the restart".to_string()),
+            )]);
+            cache.register_execution(Arc::new(TestExecution {
+                executions: executions.clone(),
+                gate: None,
+            }));
+
+            let alice = cache.execute(UserId("alice"), ProcessId(1), 100).await;
+            assert_eq!(alice.unwrap().as_str(), "before the restart");
+            assert_eq!(executions.load(Ordering::SeqCst), 0);
+
+            // The same process id of another user was not executed before the restart.
+            let bob = cache.execute(UserId("bob"), ProcessId(1), 200).await;
+            assert_eq!(bob.unwrap().as_str(), "bob:1:200");
+            assert_eq!(executions.load(Ordering::SeqCst), 1);
         });
     }
 

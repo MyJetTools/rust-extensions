@@ -38,6 +38,9 @@ type Core<TProcessId, TParams, TOk, TErr> = IdempotencyCore<
 /// concurrent retries, but do not remember anything afterwards". In-flight executions are
 /// never eviction candidates, so they do not count against `max_amount`.
 ///
+/// The results live in memory, so a restart forgets them. To answer a retry which comes after
+/// it, store the results yourself and hand them back at start - [`IdempotencyCache::init`].
+///
 /// Lookups are a linear scan over a single queue, which is the right shape at these sizes
 /// (comparing typical ids is cheap - a `String` comparison rejects on length first) and
 /// keeps the whole state in one container. It is not the right shape for a `max_amount`
@@ -151,6 +154,29 @@ impl<
         execution: RegisteredExecution<TProcessId, TParams, TOk, TErr>,
     ) {
         self.core.register_execution(execution);
+    }
+
+    /// Fills the cache at start with the results which were produced before it: a retry of
+    /// any of these process ids gets its result and executes nothing.
+    ///
+    /// Each item is a process id and its result, **the oldest first** - they are evicted in
+    /// this very order. The last `max_amount` of them are kept, and if a process id occurs
+    /// more than once, its last result counts.
+    ///
+    /// Call it once and before the first `execute`; whether the execution is registered by
+    /// then does not matter. Panics if the cache already holds anything: a request which was
+    /// let in earlier could have been a retry of one of `items`, and then it was executed
+    /// twice.
+    ///
+    /// ```no_run
+    /// # use rust_extensions::idempotency::by_process_id::IdempotencyCache;
+    /// # struct Row { process_id: String, receipt: String }
+    /// # fn example(charges: IdempotencyCache<String, f64, String, String>, rows: Vec<Row>) {
+    /// charges.init(rows.into_iter().map(|row| (row.process_id, Ok(row.receipt))));
+    /// # }
+    /// ```
+    pub fn init(&self, items: impl IntoIterator<Item = (TProcessId, Result<TOk, TErr>)>) {
+        self.core.init(items.into_iter());
     }
 
     /// Returns the result of `process_id`, executing it only if it has to be executed.
@@ -756,6 +782,146 @@ mod tests {
         let cache: TestCache = IdempotencyCache::new("test");
         cache.register_execution(Arc::new(TestExecution::new(TestOutcome::Ok)));
         cache.register_execution(Arc::new(TestExecution::new(TestOutcome::Ok)));
+    }
+
+    fn init_item(key: &str, result: Result<&str, &str>) -> (String, Result<String, String>) {
+        let result = result.map(str::to_string).map_err(str::to_string);
+        (key.to_string(), result)
+    }
+
+    fn get_ok(cache: &TestCache, key: &str) -> Option<String> {
+        let result = cache.get_if_completed(&key.to_string())?;
+        Some(result.unwrap().to_string())
+    }
+
+    #[test]
+    fn retry_of_a_key_from_init_does_not_execute_anything() {
+        create_runtime().block_on(async {
+            let (cache, executions) = create_cache(TestExecution::new(TestOutcome::Ok), 10);
+
+            cache.init([
+                init_item("ok", Ok("before the restart")),
+                init_item("err", Err("refused before the restart")),
+            ]);
+            assert_eq!(cache.get_completed_amount(), 2);
+
+            let ok = cache.execute("ok".to_string(), 1).await;
+            let err = cache.execute("err".to_string(), 1).await;
+
+            assert_eq!(ok.unwrap().as_str(), "before the restart");
+            assert_eq!(err.unwrap_err().as_str(), "refused before the restart");
+            assert_eq!(executions.load(Ordering::SeqCst), 0);
+
+            // A key which was not there is executed as usual.
+            let new = cache.execute("new".to_string(), 1).await;
+            assert_eq!(new.unwrap().as_str(), "ok:1");
+            assert_eq!(executions.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn init_keeps_the_newest_results_and_they_are_evicted_oldest_first() {
+        create_runtime().block_on(async {
+            let (cache, _) = create_cache(TestExecution::new(TestOutcome::Ok), 2);
+
+            cache.init([
+                init_item("a", Ok("1")),
+                init_item("b", Ok("2")),
+                init_item("c", Ok("3")),
+            ]);
+
+            // There is room for two of them, and "a" is the oldest.
+            assert_eq!(cache.get_completed_amount(), 2);
+            assert_eq!(get_ok(&cache, "a"), None);
+            assert_eq!(get_ok(&cache, "b").as_deref(), Some("2"));
+            assert_eq!(get_ok(&cache, "c").as_deref(), Some("3"));
+
+            // From here on they are evicted the way any other result is.
+            cache.execute("d".to_string(), 4).await.unwrap();
+
+            assert_eq!(cache.get_completed_amount(), 2);
+            assert_eq!(get_ok(&cache, "b"), None);
+            assert_eq!(get_ok(&cache, "c").as_deref(), Some("3"));
+            assert_eq!(get_ok(&cache, "d").as_deref(), Some("ok:4"));
+        });
+    }
+
+    /// A key may have been executed more than once before the restart - after it had been
+    /// evicted, for example. The answer which was given last is the one to repeat.
+    #[test]
+    fn last_result_counts_when_init_gets_the_same_key_twice() {
+        create_runtime().block_on(async {
+            let (cache, _) = create_cache(TestExecution::new(TestOutcome::Ok), 3);
+
+            cache.init([
+                init_item("a", Ok("1")),
+                init_item("b", Ok("first")),
+                init_item("c", Ok("3")),
+                init_item("b", Ok("last")),
+            ]);
+
+            // "b" takes one place out of three, so there is one left for "a".
+            assert_eq!(cache.get_completed_amount(), 3);
+            assert_eq!(get_ok(&cache, "a").as_deref(), Some("1"));
+            assert_eq!(get_ok(&cache, "b").as_deref(), Some("last"));
+            assert_eq!(get_ok(&cache, "c").as_deref(), Some("3"));
+
+            // And that place is the one of its last result, so "b" outlives "c".
+            cache.execute("d".to_string(), 4).await.unwrap();
+            cache.execute("e".to_string(), 5).await.unwrap();
+
+            assert_eq!(get_ok(&cache, "a"), None);
+            assert_eq!(get_ok(&cache, "c"), None);
+            assert_eq!(get_ok(&cache, "b").as_deref(), Some("last"));
+        });
+    }
+
+    #[test]
+    fn init_of_a_cache_with_zero_max_amount_keeps_nothing() {
+        let (cache, _) = create_cache(TestExecution::new(TestOutcome::Ok), 0);
+
+        cache.init([init_item("a", Ok("1"))]);
+
+        assert_eq!(cache.get_completed_amount(), 0);
+    }
+
+    #[test]
+    #[should_panic(expected = "Can not init the idempotency cache test")]
+    fn init_after_an_execution_panics() {
+        create_runtime().block_on(async {
+            let (cache, _) = create_cache(TestExecution::new(TestOutcome::Ok), 10);
+
+            cache.execute("a".to_string(), 1).await.unwrap();
+            cache.init([init_item("b", Ok("2"))]);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "Can not init the idempotency cache test")]
+    fn init_during_an_execution_panics() {
+        create_runtime().block_on(async {
+            let (execution, _gate) = TestExecution::gated(TestOutcome::Ok);
+            let (cache, _) = create_cache(execution, 10);
+
+            tokio::spawn({
+                let cache = cache.clone();
+                async move { cache.execute("a".to_string(), 1).await }
+            });
+
+            yield_to_others().await;
+            assert_eq!(cache.get_executing_amount(), 1);
+
+            cache.init([init_item("b", Ok("2"))]);
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "Can not init the idempotency cache test")]
+    fn second_init_panics() {
+        let (cache, _) = create_cache(TestExecution::new(TestOutcome::Ok), 10);
+
+        cache.init([init_item("a", Ok("1"))]);
+        cache.init([init_item("b", Ok("2"))]);
     }
 
     /// Implements nothing but `PartialEq` - no `Clone`, `Hash` or `Debug`. That this
